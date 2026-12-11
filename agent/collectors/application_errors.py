@@ -32,10 +32,12 @@ APPLICATION_LOGS = [
 
 
 ERROR_PATTERNS = [
-    (re.compile(r"\b500\b"), "http_500"),
-    (re.compile(r"\b502\b"), "http_502"),
-    (re.compile(r"\b503\b"), "http_503"),
-    (re.compile(r"\b504\b"), "http_504"),
+    (re.compile(r"(?:http(?:/\d(?:\.\d)?)?\s*|status(?:_code)?\s*[=: ]\s*)50[0-4]\b", re.I), "http_5xx"),
+    (re.compile(r"\b(?:anthropic|claude|openai)\b.*\b(?:api|request|error|failed|failure|timeout|overloaded|rate.?limit)\b|\b(?:api|request)\b.*\b(?:anthropic|claude|openai)\b.*\b(?:error|failed|failure|timeout|overloaded)\b", re.I), "provider_api_error"),
+    (re.compile(r"\b(?:authentication|invalid|missing|expired)\s+(?:api\s+)?key\b|\b(?:api|authentication)\s+error\b", re.I), "api_authentication_error"),
+    (re.compile(r"\b500\b.*\b(?:internal server error|server error)\b|\b(?:internal server error|server error)\b.*\b500\b", re.I), "http_5xx"),
+    (re.compile(r"\b502\b|\b503\b|\b504\b"), "http_5xx"),
+    (re.compile(r"Traceback \(most recent call last\):", re.I), "traceback"),
     (re.compile(r"\bERROR\b", re.I), "error"),
     (re.compile(r"\bEXCEPTION\b", re.I), "exception"),
     (re.compile(r"\bTRACEBACK\b", re.I), "traceback"),
@@ -70,6 +72,9 @@ def _severity(classification):
         "unhandled_exception",
         "uncaught_exception",
         "database_connection",
+        "http_5xx",
+        "provider_api_error",
+        "api_authentication_error",
     }:
         return "critical"
 
@@ -85,13 +90,27 @@ def _severity(classification):
     return "medium"
 
 
-def _read_recent_lines(path, hours=24):
+SENSITIVE_PATTERNS = [
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.I), "Bearer [REDACTED]"),
+    (re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{12,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\b(api[_ -]?key|access[_ -]?token|secret)\s*[:=]\s*[^\s,;]+", re.I), r"\1=[REDACTED]"),
+]
+
+
+def _redact_sensitive(message):
+    for pattern, replacement in SENSITIVE_PATTERNS:
+        message = pattern.sub(replacement, message)
+    return message
+
+
+def _read_recent_lines(path, hours=24, now=None):
     file_path = Path(path)
 
     if not file_path.exists():
         return []
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=hours)
 
     try:
         lines = file_path.read_text(
@@ -104,18 +123,35 @@ def _read_recent_lines(path, hours=24):
     results = []
 
     for line in lines[-5000:]:
+        # Skip dated entries outside the analysis window. Timestamp-less lines
+        # are retained because many application log formats omit timestamps.
+        timestamp = _parse_timestamp(line)
+        if timestamp is not None and timestamp < cutoff:
+            continue
         classification = _classify(line)
 
         if not classification:
             continue
 
         results.append({
-            "message": line[:2000],
+            "message": _redact_sensitive(line[:2000]),
             "classification": classification,
             "severity": _severity(classification),
         })
 
     return results
+
+
+def _parse_timestamp(line):
+    match = re.search(r"\b(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)", line)
+    if not match:
+        return None
+    value = match.group(1).replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(value)
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def collect_application_errors(hours=24):
@@ -164,9 +200,31 @@ def collect_application_errors(hours=24):
             1 for e in unique
             if e["severity"] == "high"
         )
+        medium_count = sum(1 for e in app_errors if e["severity"] == "medium")
 
         # Avoid creating incidents for one harmless error.
-        if critical_count >= 3:
+        # A single traceback or upstream API/HTTP 5xx is actionable. Generic
+        # error words still require repetition to avoid alerting on harmless
+        # one-off messages and expected validation errors.
+        immediate = [e for e in unique if e["classification"] in {
+            "traceback", "http_5xx", "provider_api_error", "api_authentication_error",
+            "fatal", "unhandled_exception", "uncaught_exception",
+        }]
+        if immediate:
+            first = immediate[-1]
+            incidents.append({
+                "id": f"application:{app['type']}:{first['classification']}",
+                "severity": "critical",
+                "type": "application_errors",
+                "title": f"{app['name']} application error: {first['classification'].replace('_', ' ')}",
+                "description": first["message"],
+                "metadata": {
+                    "application": app["name"], "type": app["type"],
+                    "critical_count": critical_count, "high_count": high_count,
+                    "classification": first["classification"], "log": first.get("log"),
+                },
+            })
+        elif critical_count >= 3:
             incidents.append({
                 "id": f"application:{app['type']}:critical-errors",
                 "severity": "critical",
@@ -199,6 +257,22 @@ def collect_application_errors(hours=24):
                     "type": app["type"],
                     "critical_count": critical_count,
                     "high_count": high_count,
+                },
+            })
+        elif medium_count >= 5:
+            incidents.append({
+                "id": f"application:{app['type']}:repeated-errors",
+                "severity": "warning",
+                "type": "application_errors",
+                "title": f"{app['name']} has repeated application errors",
+                "description": (
+                    f"{app['name']} produced {medium_count} application errors "
+                    f"in the last {hours} hours."
+                ),
+                "metadata": {
+                    "application": app["name"], "type": app["type"],
+                    "critical_count": critical_count, "high_count": high_count,
+                    "medium_count": medium_count,
                 },
             })
 

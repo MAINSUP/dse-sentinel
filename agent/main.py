@@ -13,6 +13,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from email_notifier import EmailNotifier
 from dotenv import load_dotenv
 from process_baseline import ProcessBaselineMonitor
+from collectors.application_errors import collect_application_errors
+from collectors.applications import collect_applications as collect_http_health
+from collectors.deployment_state import collect_deployment_state as collect_deployment_status
+from detectors_application import detect_application_failures as detect_http_failures
+from push_notifier import NtfyNotifier
+from notification_router import NotificationRouter
 
 load_dotenv()
 
@@ -292,9 +298,8 @@ def collect_applications() -> List[Dict[str, Any]]:
 
 
 def collect_deployment_state() -> Dict[str, Any]:
-    return {
-        "status": "synced",
-        "last_check": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    return latest_agent_data.get("deployment_state") or {
+        "available": False, "deployments": [], "incidents": [],
     }
 
 
@@ -673,6 +678,8 @@ class IncidentManager:
 
 incident_manager = IncidentManager()
 email_notifier = EmailNotifier()
+push_notifier = NtfyNotifier()
+notification_router = NotificationRouter(push_notifier, email_notifier)
 latest_agent_data = {}
 
 mia_process_monitor = ProcessBaselineMonitor(
@@ -697,12 +704,18 @@ def run_agent_loop():
             ports = get_listening_ports()
             journal = journal_collector.collect()
             apps = collect_applications()
+            application_errors = collect_application_errors()
+            http_health = collect_http_health()
+            deployment_state = collect_deployment_status()
             detections = (
                 detector.check_systemd_services(systemd_svcs)
                 + detector.check_pm2_processes(pm2_svcs)
                 + check_listening_ports(ports)
                 + check_journal_errors(journal)
                 + detect_application_failures(apps)
+                + application_errors.get("incidents", [])
+                + detect_http_failures(http_health)
+                + deployment_state.get("incidents", [])
             )
             mia_memory = mia_process_monitor.update()
             if mia_memory.get("incident"):
@@ -719,12 +732,12 @@ def run_agent_loop():
                     global journal_error_email_sent
 
                     if not journal_error_email_sent:
-                        email_notifier.send_incident(incident)
+                        notification_router.send_incident(incident)
                         journal_error_email_sent = True
 
            # All other incidents keep the normal "new incident" behavior.
                 elif incident_id not in previous_incident_ids:
-                    email_notifier.send_incident(incident)
+                    notification_router.send_incident(incident)
 
              # Reset the journal email lock once the journal condition clears.
             if not any(
@@ -738,6 +751,9 @@ def run_agent_loop():
                 "history": incident_manager.get_history(),
                 "journal": journal,
                 "applications": apps,
+                "application_errors": application_errors,
+                "http_health": http_health,
+                "deployment_state": deployment_state,
             }
         except Exception as err:
             print(f"[Sentinel Background Agent Error] {err}")
@@ -761,7 +777,36 @@ app.add_middleware(
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "dse-sentinel-api"}
+    active = latest_agent_data.get("active_incidents")
+    if active is None:
+        status = "unknown"
+        active = []
+    else:
+        status = "degraded" if active else "ok"
+    return {
+        "status": status,
+        "service": "dse-sentinel-api",
+        "process_status": "ok",
+        "active_incident_count": len(active),
+    }
+
+
+@app.get("/api/incidents")
+def incidents():
+    return {
+        "status": ("degraded" if latest_agent_data.get("active_incidents") else "ok")
+        if "active_incidents" in latest_agent_data else "unknown",
+        "active": latest_agent_data.get("active_incidents", []),
+        "events": latest_agent_data.get("events", []),
+        "history": latest_agent_data.get("history", []),
+    }
+
+
+@app.get("/api/application-errors")
+def application_errors():
+    return latest_agent_data.get("application_errors") or {
+        "available": False, "window_hours": 24, "applications": [], "incidents": [],
+    }
 
 
 @app.get("/api/system")
@@ -813,6 +858,8 @@ def overview():
     return {
         "system": sys_info,
         "applications": apps_info,
+        "application_health": latest_agent_data.get("http_health", {}),
+        "application_errors": latest_agent_data.get("application_errors", {}),
         "deployments": collect_deployment_state(),
         "services": {"systemd": systemd_svcs, "pm2": pm2_svcs},
         "network": {"listening_ports": listening},
@@ -821,6 +868,13 @@ def overview():
             "active": latest_agent_data.get("active_incidents", []),
             "events": latest_agent_data.get("events", []),
             "history": latest_agent_data.get("history", []),
+        },
+        "health": {
+            "status": (
+                "unknown" if "active_incidents" not in latest_agent_data
+                else "degraded" if latest_agent_data.get("active_incidents") else "ok"
+            ),
+            "active_incident_count": len(latest_agent_data.get("active_incidents", [])),
         },
         "journal": latest_agent_data.get("journal", {}),
         "process_baselines": {"mia-web": mia_process_monitor.get_status()},
