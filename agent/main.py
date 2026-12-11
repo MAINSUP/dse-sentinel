@@ -8,8 +8,9 @@ import subprocess
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from email_notifier import EmailNotifier
 from dotenv import load_dotenv
 from process_baseline import ProcessBaselineMonitor
@@ -19,6 +20,7 @@ from collectors.deployment_state import collect_deployment_state as collect_depl
 from detectors_application import detect_application_failures as detect_http_failures
 from push_notifier import NtfyNotifier
 from notification_router import NotificationRouter
+from github_webhook import GitHubPushWebhook
 
 load_dotenv()
 
@@ -682,6 +684,29 @@ push_notifier = NtfyNotifier()
 notification_router = NotificationRouter(push_notifier, email_notifier)
 latest_agent_data = {}
 
+
+def launch_sentinel_web_deployment(branch: str, commit: str) -> None:
+    script = Path(__file__).with_name("deploy_sentinel_web.sh")
+    log_path = Path(__file__).with_name("deployment_webhook.log")
+    with log_path.open("ab") as output_log:
+        subprocess.Popen(
+            ["/bin/bash", str(script), branch, commit],
+            cwd=str(script.parent.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=output_log,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+            start_new_session=True,
+        )
+
+
+github_push_webhook = GitHubPushWebhook(
+    secret=os.getenv("GITHUB_WEBHOOK_SECRET", ""),
+    repository=os.getenv("GITHUB_WEBHOOK_REPOSITORY", "MAINSUP/sentinel-web"),
+    branch=os.getenv("GITHUB_WEBHOOK_BRANCH", "master"),
+    launch_deployment=launch_sentinel_web_deployment,
+)
+
 mia_process_monitor = ProcessBaselineMonitor(
     name="mia-web",
     cwd="/home/mainsup/projects/MIA/mia-web/mia-web-app",
@@ -807,6 +832,36 @@ def application_errors():
     return latest_agent_data.get("application_errors") or {
         "available": False, "window_hours": 24, "applications": [], "incidents": [],
     }
+
+
+@app.post("/api/webhooks/github/push")
+async def github_push(request: Request):
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > 5 * 1024 * 1024:
+                return JSONResponse(
+                    content={"status": "invalid", "detail": "Payload too large"},
+                    status_code=413,
+                )
+        except ValueError:
+            return JSONResponse(
+                content={"status": "invalid", "detail": "Invalid content length"},
+                status_code=400,
+            )
+    body = await request.body()
+    if len(body) > 5 * 1024 * 1024:
+        return JSONResponse(
+            content={"status": "invalid", "detail": "Payload too large"},
+            status_code=413,
+        )
+    status, result = github_push_webhook.handle(
+        signature=request.headers.get("x-hub-signature-256", ""),
+        event=request.headers.get("x-github-event", ""),
+        delivery_id=request.headers.get("x-github-delivery", ""),
+        body=body,
+    )
+    return JSONResponse(content=result, status_code=status)
 
 
 @app.get("/api/system")

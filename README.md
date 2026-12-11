@@ -23,6 +23,14 @@ When `NTFY_TOPIC` is set, Sentinel sends push notifications first. If push deliv
 
 The current notification cooldown is 900 seconds per incident ID.
 
+## GitHub push deployment for the admin panel
+
+Sentinel can receive a signed `push` event for `MAINSUP/sentinel-web` and asynchronously deploy pushes to `master`. The API route is `POST /api/webhooks/github/push`; configure the public payload URL as `https://sentinel.dse.codes/api/webhooks/github/push` if the domain's `/api` proxy forwards to the Sentinel API. In the `sentinel-web` repository, add a webhook with content type `application/json`, a strong random secret, and the **push** event only. Store the same secret in `GITHUB_WEBHOOK_SECRET` in the Sentinel API service environment; leave it unset until ready, as the route returns `503` without it. GitHub delivery signatures are checked against the raw request body, and delivery IDs are deduplicated in memory.
+
+The listener accepts only the configured repository and branch (`GITHUB_WEBHOOK_REPOSITORY` and `GITHUB_WEBHOOK_BRANCH`, defaulting to `MAINSUP/sentinel-web` and `master`). `SENTINEL_WEB_REPO_DIR` defaults to `/home/mainsup/projects/sentinel-web`; `SENTINEL_NODE_BIN_DIR` defaults to the Node 24.18.1 NVM bin path used by this host's PM2 configuration. The fixed deploy script verifies the local Git origin, fetches the configured branch, fast-forwards only, installs locked npm dependencies, builds the panel, and restarts `sentinel-web.service`. The API service account must be able to read and update that checkout, run Node/npm, and restart that service through non-interactive sudo. The API route returns `202` when deployment is queued; script output is written to `agent/deployment_webhook.log` beside the running backend. A failed build or missing host permission is recorded there.
+
+This code does not create the GitHub webhook or change the VPS. Deploy this code and configure the service environment first, then add the repository webhook with the exact URL and secret.
+
 ## Checks
 
 From the `agent` directory, run the standard-library test suite:

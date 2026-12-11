@@ -1,4 +1,7 @@
 import tempfile
+import hashlib
+import hmac
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -7,6 +10,7 @@ from collectors import application_errors
 from collectors import deployment_state
 from detectors_application import detect_application_failures
 from notification_router import NotificationRouter
+from github_webhook import GitHubPushWebhook
 
 
 class ApplicationLogTests(unittest.TestCase):
@@ -114,6 +118,61 @@ class NotificationRouterTests(unittest.TestCase):
         self.assertEqual(push.calls, 0)
         self.assertEqual(email.calls, 1)
 
+
+class GitHubPushWebhookTests(unittest.TestCase):
+    def setUp(self):
+        self.secret = "test-secret-that-is-not-for-production"
+        self.launches = []
+        self.handler = GitHubPushWebhook(
+            secret=self.secret,
+            repository="MAINSUP/sentinel-web",
+            branch="master",
+            launch_deployment=lambda branch, commit: self.launches.append((branch, commit)),
+        )
+        self.payload = json.dumps({
+            "repository": {"full_name": "MAINSUP/sentinel-web"},
+            "ref": "refs/heads/master",
+            "after": "a" * 40,
+            "deleted": False,
+        }).encode()
+        self.signature = "sha256=" + hmac.new(
+            self.secret.encode(), self.payload, hashlib.sha256
+        ).hexdigest()
+
+    def test_valid_push_launches_once_and_duplicate_delivery_is_ignored(self):
+        first = self.handler.handle(self.signature, "push", "delivery-1", self.payload)
+        duplicate = self.handler.handle(self.signature, "push", "delivery-1", self.payload)
+        duplicate_commit = self.handler.handle(self.signature, "push", "delivery-2", self.payload)
+        self.assertEqual(first[0], 202)
+        self.assertEqual(first[1]["status"], "accepted")
+        self.assertEqual(duplicate[1]["status"], "duplicate")
+        self.assertEqual(duplicate_commit[1]["status"], "duplicate")
+        self.assertEqual(self.launches, [("master", "a" * 40)])
+
+    def test_invalid_signature_and_other_repository_do_not_deploy(self):
+        self.assertEqual(
+            self.handler.handle("sha256=bad", "push", "delivery-2", self.payload)[0], 401
+        )
+        other_repo = self.payload.replace(b"MAINSUP/sentinel-web", b"someone/else")
+        other_signature = "sha256=" + hmac.new(
+            self.secret.encode(), other_repo, hashlib.sha256
+        ).hexdigest()
+        ignored = self.handler.handle(other_signature, "push", "delivery-3", other_repo)
+        self.assertEqual(ignored[1]["status"], "ignored")
+        self.assertEqual(self.launches, [])
+
+    def test_non_deployment_branch_and_missing_secret_are_safe(self):
+        wrong_branch = self.payload.replace(b"refs/heads/master", b"refs/heads/feature")
+        signature = "sha256=" + hmac.new(
+            self.secret.encode(), wrong_branch, hashlib.sha256
+        ).hexdigest()
+        ignored = self.handler.handle(signature, "push", "delivery-4", wrong_branch)
+        self.assertEqual(ignored[1]["status"], "ignored")
+        disabled = GitHubPushWebhook(secret="").handle(
+            self.signature, "push", "delivery-5", self.payload
+        )
+        self.assertEqual(disabled[0], 503)
+        self.assertEqual(self.launches, [])
 
 if __name__ == "__main__":
     unittest.main()
